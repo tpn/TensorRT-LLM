@@ -606,6 +606,10 @@ class CuteDslFusedMoEMxfp8Runner(TunableRunner):
     def _tile_sizes() -> list[int]:
         return [128, 256]
 
+    @staticmethod
+    def tile_size_of(tactic: int | None) -> int:
+        return tactic if isinstance(tactic, int) and tactic > 0 else 128
+
     def get_tuning_config(self) -> TuningConfig:
         key = self.unique_id()
         if key not in self.__class__.tuning_config_cache:
