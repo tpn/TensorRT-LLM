@@ -64,6 +64,7 @@ from ...impl_contract import (
     MoEProblem,
     MoERejectReason,
     MoERunContext,
+    MoESortTables,
     MoEStaticCapability,
     check_quant_matches_identity,
     require_comm_plan,
@@ -481,6 +482,11 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         # the scale width.
         return x, x_sf.view(x_row, self.hidden_size // sf_vec_size)
 
+    def consumes_sort_tables(self) -> bool:
+        """``run_moe_mxfp8`` runs on the routing kernel's tables when they match
+        the tuned tile; not with a slot remap or locality-domain split."""
+        return self.num_slots == self.num_experts and self._locality_domain_runtime is None
+
     def run_moe(self, ctx: MoERunContext, *, workspace: dict | None = None) -> torch.Tensor:
         del workspace  # the fused kernel allocates its own intermediates
         plan = require_comm_plan(self, ctx)
@@ -491,6 +497,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             x_sf=ctx.x_sf,
             moe_output=plan.moe_output,
             enable_alltoall=plan.enable_alltoall,
+            sort_tables=ctx.sort_tables,
         )
 
     def _fused_fc12_constants(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -520,6 +527,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         x_sf: torch.Tensor | None,
         moe_output: torch.Tensor | None = None,
         enable_alltoall: bool = False,
+        sort_tables: MoESortTables | None = None,
     ) -> torch.Tensor:
         """Autotuner wrapper: picks the routing tile and runs the fused op.
 
@@ -587,6 +595,14 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             runner.get_tuning_config(),
             inputs,
         )
+        if sort_tables is not None and runner.tile_size_of(best_tactic) == sort_tables.tile_size:
+            assert not use_locality_domain
+            return self.run_moe_mxfp8_impl(
+                *inputs,
+                enable_alltoall=enable_alltoall,
+                tile_size=sort_tables.tile_size,
+                sort_tables=sort_tables,
+            )
         return runner(inputs, tactic=best_tactic)
 
     def _memset_moe_output(
@@ -717,12 +733,26 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         moe_output: torch.Tensor,
         enable_alltoall: bool = False,
         tile_size: int = 128,
+        sort_tables: MoESortTables | None = None,
     ) -> torch.Tensor:
         """MXFP8 MoE via the fused FC1+FC2 CuTe DSL kernel."""
         effective_top_k = token_selected_experts.size(1)
         esp = self.expert_size_per_partition
         slot_start = self.slot_start
 
+        if sort_tables is not None:
+            assert sort_tables.tile_size == tile_size
+            sort_outputs = sort_tables.outputs
+        else:
+            sort_outputs = torch.ops.trtllm.moe_sort(
+                token_selected_experts=token_selected_experts,
+                token_final_scales=token_final_scales,
+                num_experts=self.num_slots,
+                top_k=effective_top_k,
+                local_expert_offset=slot_start,
+                local_num_experts=esp,
+                tile_tokens_dim=tile_size,
+            )
         (
             tile_idx_to_expert_idx,
             tile_idx_to_mn_limit,
@@ -730,15 +760,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             permuted_idx_to_expanded_idx,
             total_num_padded_tokens,
             num_non_exiting_tiles,
-        ) = torch.ops.trtllm.moe_sort(
-            token_selected_experts=token_selected_experts,
-            token_final_scales=token_final_scales,
-            num_experts=self.num_slots,
-            top_k=effective_top_k,
-            local_expert_offset=slot_start,
-            local_num_experts=esp,
-            tile_tokens_dim=tile_size,
-        )
+        ) = sort_outputs
 
         # The fused finalize scatter-adds into moe_output, so the rows this
         # rank produces must be zero on entry. In the dense case (the same

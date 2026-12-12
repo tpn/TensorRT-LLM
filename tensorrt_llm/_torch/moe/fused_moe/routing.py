@@ -14,7 +14,10 @@ from torch import nn
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.llmapi.utils import enable_llm_debug
 
-from ...cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from ...cute_dsl_utils import (
+    IS_CUDA_COOP_CUTLASS_AVAILABLE,
+    IS_CUTLASS_DSL_AVAILABLE,
+)
 
 if TYPE_CHECKING:
     from .impl_contract import MoESortTables
@@ -438,6 +441,75 @@ class BaseMoeRoutingMethod(nn.Module):
         return self.routing_method_type
 
 
+def _try_coop_apply_with_sort(
+    router_logits: torch.Tensor,
+    *,
+    top_k: int,
+    local_expert_offset: int,
+    local_num_experts: int,
+    mode: int,
+    bias: Optional[torch.Tensor] = None,
+    n_group: int = 1,
+    topk_group: int = 1,
+    routed_scaling_factor: float = 1.0,
+    renormalize: bool = True,
+    output_dtype: torch.dtype = torch.float32,
+    tile_size: int = 128,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, "MoESortTables"]]:
+    """Attempt fused ``cuda.coop.cutlass`` routing + ``MoESortTables``, declining cleanly on mismatch."""
+    if not IS_CUDA_COOP_CUTLASS_AVAILABLE or torch.compiler.is_compiling():
+        return None
+    if (
+        not router_logits.is_cuda
+        or router_logits.ndim != 2
+        or not router_logits.is_contiguous()
+        or router_logits.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or output_dtype not in (torch.float32, torch.bfloat16, torch.float16)
+    ):
+        return None
+    from ..kernels import coop_moe_route_sort
+    from .impl_contract import MoESortTables
+
+    if not coop_moe_route_sort.serves_route_and_sort(
+        router_logits.shape[0],
+        router_logits.shape[1],
+        top_k,
+        local_expert_offset,
+        local_num_experts,
+        router_logits.device,
+        n_group=n_group,
+        topk_group=topk_group,
+        tile_size=tile_size,
+    ):
+        return None
+    if bias is not None:
+        if (
+            not bias.is_cuda
+            or bias.device != router_logits.device
+            or bias.ndim != 1
+            or bias.numel() != router_logits.shape[1]
+            or bias.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        ):
+            return None
+        if not bias.is_contiguous():
+            bias = bias.contiguous()
+    topk_ids, topk_weights, sort_outputs = coop_moe_route_sort.coop_moe_route_and_sort(
+        router_logits,
+        top_k=top_k,
+        local_expert_offset=local_expert_offset,
+        local_num_experts=local_num_experts,
+        tile_size=tile_size,
+        mode=coop_moe_route_sort.RoutingMode(mode),
+        bias=bias,
+        n_group=n_group,
+        topk_group=topk_group,
+        routed_scaling_factor=routed_scaling_factor,
+        renormalize=renormalize,
+        output_dtype=output_dtype,
+    )
+    return topk_ids, topk_weights, MoESortTables(tile_size, sort_outputs)
+
+
 class DefaultMoeRoutingMethod(BaseMoeRoutingMethod):
 
     def __init__(self,
@@ -471,6 +543,48 @@ class DefaultMoeRoutingMethod(BaseMoeRoutingMethod):
         else:
             return torch.ops.trtllm.default_moe_routing_op(
                 router_logits, self.top_k, self.output_dtype)
+
+    def apply_with_sort(
+        self,
+        router_logits: torch.Tensor,
+        local_expert_offset: int,
+        local_num_experts: int,
+        tile_size: int = 128,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, "MoESortTables"]]:
+        if self.force_enable_pytorch_op:
+            return None
+        return _try_coop_apply_with_sort(
+            router_logits,
+            top_k=self.top_k,
+            local_expert_offset=local_expert_offset,
+            local_num_experts=local_num_experts,
+            mode=2,  # RoutingMode.SOFTMAX_TOPK
+            output_dtype=self.output_dtype,
+            tile_size=tile_size,
+        )
+
+    def serves_with_sort(
+        self,
+        num_tokens: int,
+        num_experts: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+        device: torch.device,
+        tile_size: int = 128,
+    ) -> bool:
+        if self.force_enable_pytorch_op or not IS_CUDA_COOP_CUTLASS_AVAILABLE:
+            return False
+        from ..kernels import coop_moe_route_sort
+
+        return coop_moe_route_sort.serves_route_and_sort(
+            num_tokens,
+            num_experts,
+            self.top_k,
+            local_expert_offset,
+            local_num_experts,
+            device,
+            tile_size=tile_size,
+        )
 
     @property
     def routing_method_type(self):
@@ -630,6 +744,7 @@ class DeepSeekV3MoeRoutingMethod(BaseMoeRoutingMethod):
         if IS_CUTLASS_DSL_AVAILABLE and is_fused and n_group == 1 and topk_group == 1:
             from ..kernels.blackwell import kimi_k3_routing
             self._sort_kernel_applies = top_k == kimi_k3_routing.TOP_K
+        self._coop_sort_applies = bool(is_fused and IS_CUDA_COOP_CUTLASS_AVAILABLE)
 
     def apply(
         self,
@@ -643,31 +758,52 @@ class DeepSeekV3MoeRoutingMethod(BaseMoeRoutingMethod):
         router_logits: torch.Tensor,
         local_expert_offset: int,
         local_num_experts: int,
+        tile_size: int = 128,
     ) -> Optional[tuple[torch.Tensor, torch.Tensor, "MoESortTables"]]:
-        """Ungrouped fused top-16 routing of decode batches: the
-        ``noaux_tc_route_sort`` kernel (``kimi_k3_routing.py``), bitwise
-        ``noaux_tc_op`` + ``moe_sort``."""
-        if not self._sort_kernel_applies or torch.compiler.is_compiling():
-            return None
-        from ..kernels.blackwell import kimi_k3_routing
-        from .impl_contract import MoESortTables
+        """Fused ``noaux_tc`` routing + ``moe_sort`` tables.
 
-        # Decline out-of-scope shapes before the op (the op validates tensors
-        # and raises rather than declining); dtype/alignment still fall to the op.
-        if not kimi_k3_routing.serves(
-                router_logits.shape[0],
-                router_logits.shape[1],
-                local_expert_offset,
-                local_num_experts,
-                router_logits.device,
-        ):
+        Prefers ``kimi_k3_routing`` on ungrouped top-16 decode batches (up to 1024 experts),
+        and otherwise routes grouped/flat configurations up to 512 experts via
+        ``coop_moe_route_sort`` when ``cuda.coop.cutlass`` is available.
+        """
+        if torch.compiler.is_compiling():
             return None
-        bias = self.e_score_correction_bias
-        topk_ids, topk_weights, *sort_outputs = torch.ops.trtllm.noaux_tc_route_sort(
-            router_logits, bias, float(self.routing_impl.routed_scaling_factor),
-            local_expert_offset, local_num_experts)
-        return topk_ids, topk_weights, MoESortTables(kimi_k3_routing.TILE_SIZE,
-                                                     tuple(sort_outputs))
+        if self._sort_kernel_applies and tile_size == 128:
+            from ..kernels.blackwell import kimi_k3_routing
+            from .impl_contract import MoESortTables
+
+            # Decline out-of-scope shapes before the op (the op validates tensors
+            # and raises rather than declining); dtype/alignment still fall to the op.
+            if kimi_k3_routing.serves(
+                    router_logits.shape[0],
+                    router_logits.shape[1],
+                    local_expert_offset,
+                    local_num_experts,
+                    router_logits.device,
+            ):
+                bias = self.e_score_correction_bias
+                topk_ids, topk_weights, *sort_outputs = torch.ops.trtllm.noaux_tc_route_sort(
+                    router_logits, bias,
+                    float(self.routing_impl.routed_scaling_factor),
+                    local_expert_offset, local_num_experts)
+                return topk_ids, topk_weights, MoESortTables(
+                    kimi_k3_routing.TILE_SIZE, tuple(sort_outputs))
+
+        if not self._coop_sort_applies or not self.routing_impl.is_fused:
+            return None
+        return _try_coop_apply_with_sort(
+            router_logits,
+            top_k=self.top_k,
+            local_expert_offset=local_expert_offset,
+            local_num_experts=local_num_experts,
+            mode=0,  # RoutingMode.DEEPSEEK_V3
+            bias=self.e_score_correction_bias,
+            n_group=self.n_group,
+            topk_group=self.topk_group,
+            routed_scaling_factor=float(self.routing_impl.routed_scaling_factor),
+            output_dtype=torch.float32,
+            tile_size=tile_size,
+        )
 
     def serves_with_sort(
         self,
@@ -676,13 +812,29 @@ class DeepSeekV3MoeRoutingMethod(BaseMoeRoutingMethod):
         local_expert_offset: int,
         local_num_experts: int,
         device: torch.device,
+        tile_size: int = 128,
     ) -> bool:
-        if not self._sort_kernel_applies:
-            return False
-        from ..kernels.blackwell import kimi_k3_routing
-        return kimi_k3_routing.serves(num_tokens, num_experts,
+        if self._sort_kernel_applies and tile_size == 128:
+            from ..kernels.blackwell import kimi_k3_routing
+            if kimi_k3_routing.serves(num_tokens, num_experts,
                                       local_expert_offset, local_num_experts,
-                                      device)
+                                      device):
+                return True
+        if not self._coop_sort_applies or not self.routing_impl.is_fused:
+            return False
+        from ..kernels import coop_moe_route_sort
+
+        return coop_moe_route_sort.serves_route_and_sort(
+            num_tokens,
+            num_experts,
+            self.top_k,
+            local_expert_offset,
+            local_num_experts,
+            device,
+            n_group=self.n_group,
+            topk_group=self.topk_group,
+            tile_size=tile_size,
+        )
 
     @property
     def e_score_correction_bias(self) -> torch.Tensor:
@@ -946,6 +1098,52 @@ class MiniMaxM2MoeRoutingMethod(BaseMoeRoutingMethod):
         top_k_weights /= (top_k_weights.sum(dim=-1, keepdim=True) + 1e-20)
         return topk_idx.to(torch.int32), top_k_weights.to(self.output_dtype)
 
+    def _coop_mode_and_scale(self) -> tuple[int, float]:
+        return 0, 1.0  # RoutingMode.DEEPSEEK_V3 (ungrouped sigmoid+bias+renorm)
+
+    def apply_with_sort(
+        self,
+        router_logits: torch.Tensor,
+        local_expert_offset: int,
+        local_num_experts: int,
+        tile_size: int = 128,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, "MoESortTables"]]:
+        mode, scale = self._coop_mode_and_scale()
+        return _try_coop_apply_with_sort(
+            router_logits,
+            top_k=self.top_k,
+            local_expert_offset=local_expert_offset,
+            local_num_experts=local_num_experts,
+            mode=mode,
+            bias=self.e_score_correction_bias,
+            routed_scaling_factor=scale,
+            output_dtype=self.output_dtype,
+            tile_size=tile_size,
+        )
+
+    def serves_with_sort(
+        self,
+        num_tokens: int,
+        num_experts: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+        device: torch.device,
+        tile_size: int = 128,
+    ) -> bool:
+        if not IS_CUDA_COOP_CUTLASS_AVAILABLE:
+            return False
+        from ..kernels import coop_moe_route_sort
+
+        return coop_moe_route_sort.serves_route_and_sort(
+            num_tokens,
+            num_experts,
+            self.top_k,
+            local_expert_offset,
+            local_num_experts,
+            device,
+            tile_size=tile_size,
+        )
+
     @property
     def e_score_correction_bias(self) -> torch.Tensor:
         return self.callable_e_score_correction_bias()
@@ -977,6 +1175,9 @@ class SqrtSoftplusMoeRoutingMethod(MiniMaxM2MoeRoutingMethod):
         scores = torch.sqrt(F.softplus(logits.float()))
         scores_with_bias = scores + e_score_correction_bias
         return scores, scores_with_bias
+
+    def _coop_mode_and_scale(self) -> tuple[int, float]:
+        return 4, 1.0  # RoutingMode.SQRT_SOFTPLUS_BIAS
 
 
 class MiniMaxM3MoeRoutingMethod(MiniMaxM2MoeRoutingMethod):
@@ -1040,6 +1241,9 @@ class MiniMaxM3MoeRoutingMethod(MiniMaxM2MoeRoutingMethod):
             top_k_weights = top_k_weights * self.routed_scaling_factor
         return topk_idx, top_k_weights
 
+    def _coop_mode_and_scale(self) -> tuple[int, float]:
+        return 0, float(self.routed_scaling_factor)
+
     @property
     def routing_method_type(self):
         return RoutingMethodType.MiniMax2
@@ -1074,6 +1278,47 @@ class SigmoidRenormMoeRoutingMethod(BaseMoeRoutingMethod):
             topk_weights = topk_weights / (
                 topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
         return topk_idx.to(torch.int32), topk_weights.to(self.output_dtype)
+
+    def apply_with_sort(
+        self,
+        router_logits: torch.Tensor,
+        local_expert_offset: int,
+        local_num_experts: int,
+        tile_size: int = 128,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, "MoESortTables"]]:
+        return _try_coop_apply_with_sort(
+            router_logits,
+            top_k=self.top_k,
+            local_expert_offset=local_expert_offset,
+            local_num_experts=local_num_experts,
+            mode=3,  # RoutingMode.SIGMOID_RENORM
+            renormalize=self.renormalize,
+            output_dtype=self.output_dtype,
+            tile_size=tile_size,
+        )
+
+    def serves_with_sort(
+        self,
+        num_tokens: int,
+        num_experts: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+        device: torch.device,
+        tile_size: int = 128,
+    ) -> bool:
+        if not IS_CUDA_COOP_CUTLASS_AVAILABLE:
+            return False
+        from ..kernels import coop_moe_route_sort
+
+        return coop_moe_route_sort.serves_route_and_sort(
+            num_tokens,
+            num_experts,
+            self.top_k,
+            local_expert_offset,
+            local_num_experts,
+            device,
+            tile_size=tile_size,
+        )
 
     @property
     def requires_separated_routing(self) -> bool:
@@ -1121,6 +1366,48 @@ class RenormalizeMoeRoutingMethod(BaseMoeRoutingMethod):
             return torch.ops.trtllm.renorm_moe_routing_op(
                 router_logits, self.top_k, self.output_dtype)
 
+    def apply_with_sort(
+        self,
+        router_logits: torch.Tensor,
+        local_expert_offset: int,
+        local_num_experts: int,
+        tile_size: int = 128,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, "MoESortTables"]]:
+        if self.force_enable_pytorch_op:
+            return None
+        return _try_coop_apply_with_sort(
+            router_logits,
+            top_k=self.top_k,
+            local_expert_offset=local_expert_offset,
+            local_num_experts=local_num_experts,
+            mode=1,  # RoutingMode.TOPK_SOFTMAX
+            output_dtype=self.output_dtype,
+            tile_size=tile_size,
+        )
+
+    def serves_with_sort(
+        self,
+        num_tokens: int,
+        num_experts: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+        device: torch.device,
+        tile_size: int = 128,
+    ) -> bool:
+        if self.force_enable_pytorch_op or not IS_CUDA_COOP_CUTLASS_AVAILABLE:
+            return False
+        from ..kernels import coop_moe_route_sort
+
+        return coop_moe_route_sort.serves_route_and_sort(
+            num_tokens,
+            num_experts,
+            self.top_k,
+            local_expert_offset,
+            local_num_experts,
+            device,
+            tile_size=tile_size,
+        )
+
     @property
     def routing_method_type(self):
         return RoutingMethodType.Renormalize
@@ -1143,6 +1430,47 @@ class Llama4RenormalizeMoeRoutingMethod(BaseMoeRoutingMethod):
                                                dim=-1)
         return topk_indices.to(torch.int32), torch.sigmoid(
             topk_values.float()).to(self.output_dtype)
+
+    def apply_with_sort(
+        self,
+        router_logits: torch.Tensor,
+        local_expert_offset: int,
+        local_num_experts: int,
+        tile_size: int = 128,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, "MoESortTables"]]:
+        return _try_coop_apply_with_sort(
+            router_logits,
+            top_k=self.top_k,
+            local_expert_offset=local_expert_offset,
+            local_num_experts=local_num_experts,
+            mode=3,  # RoutingMode.SIGMOID_RENORM (with renormalize=False -> TopK -> Sigmoid)
+            renormalize=False,
+            output_dtype=self.output_dtype,
+            tile_size=tile_size,
+        )
+
+    def serves_with_sort(
+        self,
+        num_tokens: int,
+        num_experts: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+        device: torch.device,
+        tile_size: int = 128,
+    ) -> bool:
+        if not IS_CUDA_COOP_CUTLASS_AVAILABLE:
+            return False
+        from ..kernels import coop_moe_route_sort
+
+        return coop_moe_route_sort.serves_route_and_sort(
+            num_tokens,
+            num_experts,
+            self.top_k,
+            local_expert_offset,
+            local_num_experts,
+            device,
+            tile_size=tile_size,
+        )
 
     @property
     def routing_method_type(self):
