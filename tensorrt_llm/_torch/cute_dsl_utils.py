@@ -65,6 +65,11 @@ IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE = False
 # probe; empty while the flag is True or when CuTe DSL itself is absent.
 MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON = ""
 
+# Whether ``cuda.coop.cutlass`` (``cuda-coop-cutlass``) is installed and its
+# runtime validation against ``nvidia-cutlass-dsl>=4.9`` succeeds.
+IS_CUDA_COOP_CUTLASS_AVAILABLE = False
+CUDA_COOP_CUTLASS_UNAVAILABLE_REASON = ""
+
 # SM versions each MXFP8 fused FC12 op runs on. The op runners check them, and
 # the MoE leaf builds its SM table (TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs)
 # from them.
@@ -120,6 +125,16 @@ if platform.system() != "Windows":
             logger.info(
                 f"{MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON}; MXFP8 CuTe "
                 "DSL MoE on SM100/SM103 is disabled")
+        try:
+            import cuda.coop.cutlass as _coop  # noqa: F401
+            logger.info("cuda.coop.cutlass is available")
+            IS_CUDA_COOP_CUTLASS_AVAILABLE = True
+        except (ImportError, RuntimeError, OSError, AttributeError) as e:
+            CUDA_COOP_CUTLASS_UNAVAILABLE_REASON = (
+                f"cuda.coop.cutlass unavailable ({type(e).__name__}: {e})")
+            logger.info(
+                f"{CUDA_COOP_CUTLASS_UNAVAILABLE_REASON}; cooperative CuTe DSL "
+                "kernels are disabled")
     except ImportError:
         pass
 
@@ -158,11 +173,17 @@ def graph_safe_cute_tensor(tensor,
 
 def gmem_ptr(tensor, dtype, assumed_align: int):
     """CuTe global-memory pointer of ``dtype`` to ``tensor``'s data (keeps no reference to the tensor)."""
+    import cutlass
     import cutlass.cute as cute
 
+    addr_space = (
+        cutlass.AddressSpace
+        if hasattr(cutlass, "AddressSpace")
+        else cute.AddressSpace
+    )
     return cute.runtime.make_ptr(dtype,
                                  tensor.data_ptr(),
-                                 cute.AddressSpace.gmem,
+                                 addr_space.gmem,
                                  assumed_align=assumed_align)
 
 
