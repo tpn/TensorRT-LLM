@@ -514,7 +514,12 @@ def _cute_identity() -> str:
             dsl = importlib.metadata.version("nvidia-cutlass-dsl")
         except importlib.metadata.PackageNotFoundError:
             dsl = ""
-        _cute_salt = f"{__version__}|{dsl}|{torch.cuda.get_device_capability()}"
+        try:
+            coop = importlib.metadata.version("cuda-coop-cutlass")
+        except importlib.metadata.PackageNotFoundError:
+            coop = ""
+        coop_suffix = f"|coop={coop}" if coop else ""
+        _cute_salt = f"{__version__}|{dsl}|{torch.cuda.get_device_capability()}{coop_suffix}"
     return _cute_salt
 
 
