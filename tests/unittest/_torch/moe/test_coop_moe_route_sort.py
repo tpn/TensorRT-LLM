@@ -657,6 +657,27 @@ def test_saturation_and_negative_tail_precision(m: int):
     assert (ids_ds[:, 0] == 0).all() and (ids_ds[:, 1] == 1).all()
     torch.testing.assert_close(w_ds, ref_w_ds, rtol=0, atol=0)
 
+    # Also test nonzero DeepSeek-V3 sums just below (< 2^-13, FP64 fallback)
+    # and just above (>= 2^-13, FP32 fast path) the small-sum threshold.
+    for pair in ((-11.0, -10.5), (-9.2, -9.0)):
+        ds_sub = torch.full((m, 32), -25.0, dtype=torch.float32, device=dev)
+        ds_sub[:, 2] = pair[0]
+        ds_sub[:, 5] = pair[1]
+        res_sub = r_ds.apply_with_sort(ds_sub, 0, 32)
+        assert res_sub is not None
+        ids_sub, w_sub, _ = res_sub
+        ref_ids_sub, ref_w_sub = _deepseek_v3_noaux_tc_ref(
+            ds_sub,
+            ds_bias,
+            top_k=2,
+            n_group=1,
+            topk_group=1,
+            routed_scaling_factor=2.5,
+        )
+        assert torch.equal(ids_sub, ref_ids_sub)
+        assert (ids_sub[:, 0] == 5).all() and (ids_sub[:, 1] == 2).all()
+        torch.testing.assert_close(w_sub, ref_w_sub, rtol=1e-5, atol=1e-6)
+
 
 def test_compiled_cubin_has_zero_uninlined_calls():
     """Verify via cuobjdump -sass that all CUB LTO-IR symbols inline 100% into the final cubin."""
