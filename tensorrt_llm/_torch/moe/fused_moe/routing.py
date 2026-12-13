@@ -14,10 +14,7 @@ from torch import nn
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.llmapi.utils import enable_llm_debug
 
-from ...cute_dsl_utils import (
-    IS_CUDA_COOP_CUTLASS_AVAILABLE,
-    IS_CUTLASS_DSL_AVAILABLE,
-)
+from ...cute_dsl_utils import IS_CUDA_COOP_CUTLASS_AVAILABLE, IS_CUTLASS_DSL_AVAILABLE
 
 if TYPE_CHECKING:
     from .impl_contract import MoESortTables
@@ -957,8 +954,7 @@ class DeepSeekV4MoeRoutingMethod(BaseMoeRoutingMethod):
             self, logits: torch.Tensor, input_ids: Optional[torch.Tensor]
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One launch for the draft bank; same math as ``_apply_pytorch``."""
-        from ...attention.kernels.blackwell.dspark.draft_routing import \
-            dspark_draft_routing
+        from ...attention.kernels.blackwell.dspark.draft_routing import dspark_draft_routing
 
         if self.is_hashed:
             assert input_ids is not None
@@ -1099,7 +1095,7 @@ class MiniMaxM2MoeRoutingMethod(BaseMoeRoutingMethod):
         return topk_idx.to(torch.int32), top_k_weights.to(self.output_dtype)
 
     def _coop_mode_and_scale(self) -> tuple[int, float]:
-        return 0, 1.0  # RoutingMode.DEEPSEEK_V3 (ungrouped sigmoid+bias+renorm)
+        return 3, 1.0  # RoutingMode.SIGMOID_RENORM (ungrouped 1/(1+exp(-x))+bias+renorm)
 
     def apply_with_sort(
         self,
@@ -1242,7 +1238,7 @@ class MiniMaxM3MoeRoutingMethod(MiniMaxM2MoeRoutingMethod):
         return topk_idx, top_k_weights
 
     def _coop_mode_and_scale(self) -> tuple[int, float]:
-        return 0, float(self.routed_scaling_factor)
+        return 3, float(self.routed_scaling_factor)  # RoutingMode.SIGMOID_RENORM
 
     @property
     def routing_method_type(self):
@@ -1443,7 +1439,7 @@ class Llama4RenormalizeMoeRoutingMethod(BaseMoeRoutingMethod):
             top_k=self.top_k,
             local_expert_offset=local_expert_offset,
             local_num_experts=local_num_experts,
-            mode=3,  # RoutingMode.SIGMOID_RENORM (with renormalize=False -> TopK -> Sigmoid)
+            mode=5,  # RoutingMode.TOPK_SIGMOID (TopK on raw logits -> Sigmoid)
             renormalize=False,
             output_dtype=self.output_dtype,
             tile_size=tile_size,
