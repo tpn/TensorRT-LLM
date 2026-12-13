@@ -40,7 +40,7 @@ def _import_modules():
         from tensorrt_llm._torch.moe.kernels import coop_moe_route_sort as coop_mod
 
         return cute_dsl_utils, coop_mod, routing_mod
-    except ImportError:
+    except (ImportError, RuntimeError):
         repo_root = os.path.abspath(
             os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
         )
@@ -243,8 +243,8 @@ def _deepseek_v3_noaux_tc_ref(
     topk_group: int,
     routed_scaling_factor: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact FP32 reference matching ``noaux_tc_op`` (winners ordered by ``sigmoid(x) + bias``, ties to lowest ID)."""
-    scores = torch.sigmoid(logits.float())
+    """Exact FP32 reference matching ``noaux_tc_op`` (``0.5*tanh(0.5*x)+0.5 + bias``, ties to lowest ID)."""
+    scores = 0.5 * torch.tanh(0.5 * logits.float()) + 0.5
     scores_with_bias = scores + bias.float()
     m, e = scores_with_bias.shape
     if n_group > 1 and topk_group < n_group:
@@ -263,7 +263,10 @@ def _deepseek_v3_noaux_tc_ref(
         )
     _, topk_ids = _deterministic_topk(scores_with_bias, top_k)
     topk_vals = scores.gather(1, topk_ids.long())
-    topk_vals = (topk_vals / (topk_vals.sum(dim=-1, keepdim=True) + 1e-20)) * routed_scaling_factor
+    topk_vals = (
+        (topk_vals.double() * float(routed_scaling_factor))
+        / (topk_vals.sum(dim=-1, keepdim=True).double() + 1e-20)
+    ).float()
     return topk_ids, topk_vals
 
 
@@ -586,6 +589,73 @@ def test_capability_gating_and_kimi_k3_boundary(monkeypatch):
     r_disabled = routing_mod.RenormalizeMoeRoutingMethod(top_k=8)
     assert not r_disabled.serves_with_sort(4, 128, 0, 128, logits_256.device)
     assert r_disabled.apply_with_sort(logits_256[:, :128].contiguous(), 0, 128) is None
+
+
+@pytest.mark.parametrize("m", [1, 8])
+def test_saturation_and_negative_tail_precision(m: int):
+    """Verify extreme-logit edge cases across both 1-CTA (M=1) and parallel (M=8) regimes:
+    1. Llama4 selects Top-K on raw logits before sigmoid ([20.0, 21.0] -> expert 1).
+    2. SqrtSoftplus preserves log1p(exp(-|x|)) accuracy on negative tails (x = -20.0).
+    3. DeepSeek-V3 matches noAuxTcStage.cu `0.5*tanh(0.5*x)+0.5` + FP64 small-sum renorm.
+    """
+    dev = torch.device("cuda")
+    # 1. Llama4: sigmoid(20.0) == sigmoid(21.0) == 1.0 in FP32, so Top-K MUST run on raw logits.
+    llama_logits = torch.full((m, 16), -5.0, dtype=torch.float32, device=dev)
+    llama_logits[:, 0] = 20.0
+    llama_logits[:, 1] = 21.0
+    r_llama = routing_mod.Llama4RenormalizeMoeRoutingMethod(top_k=1)
+    res_llama = r_llama.apply_with_sort(llama_logits, 0, 16)
+    assert res_llama is not None
+    ids_llama, w_llama, _ = res_llama
+    ref_ids_llama, ref_w_llama = r_llama.apply(llama_logits)
+    assert torch.equal(ids_llama, ref_ids_llama)
+    assert (ids_llama[:, 0] == 1).all()
+    torch.testing.assert_close(w_llama, ref_w_llama, rtol=0, atol=0)
+
+    # 2. SqrtSoftplus: x = -20.0 vs -22.0 must not underflow to 0 via log(1 + exp(-20)).
+    sp_logits = torch.full((m, 16), -30.0, dtype=torch.float32, device=dev)
+    sp_logits[:, 3] = -22.0
+    sp_logits[:, 7] = -20.0
+    zero_bias = torch.zeros((16,), dtype=torch.float32, device=dev)
+    r_sp = routing_mod.SqrtSoftplusMoeRoutingMethod(
+        top_k=2, num_experts=16, callable_e_score_correction_bias=lambda: zero_bias
+    )
+    res_sp = r_sp.apply_with_sort(sp_logits, 0, 16)
+    assert res_sp is not None
+    ids_sp, w_sp, _ = res_sp
+    ref_ids_sp, ref_w_sp = r_sp.apply(sp_logits)
+    assert torch.equal(ids_sp, ref_ids_sp)
+    assert (ids_sp[:, 0] == 7).all() and (ids_sp[:, 1] == 3).all()
+    torch.testing.assert_close(w_sp, ref_w_sp, rtol=1e-5, atol=1e-6)
+
+    # 3. DeepSeek-V3: 0.5*tanh(0.5*x)+0.5 saturates both -20.0 and -19.5 to 0.0f in FP32,
+    #    breaking ties to lowest expert ID (0, then 1) and returning 0.0f weights cleanly.
+    ds_logits = torch.full((m, 32), -25.0, dtype=torch.float32, device=dev)
+    ds_logits[:, 0] = -20.0
+    ds_logits[:, 1] = -19.5
+    ds_bias = torch.zeros((32,), dtype=torch.float32, device=dev)
+    r_ds = routing_mod.DeepSeekV3MoeRoutingMethod(
+        top_k=2,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=2.5,
+        callable_e_score_correction_bias=lambda: ds_bias,
+        is_fused=True,
+    )
+    res_ds = r_ds.apply_with_sort(ds_logits, 0, 32)
+    assert res_ds is not None
+    ids_ds, w_ds, _ = res_ds
+    ref_ids_ds, ref_w_ds = _deepseek_v3_noaux_tc_ref(
+        ds_logits,
+        ds_bias,
+        top_k=2,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=2.5,
+    )
+    assert torch.equal(ids_ds, ref_ids_ds)
+    assert (ids_ds[:, 0] == 0).all() and (ids_ds[:, 1] == 1).all()
+    torch.testing.assert_close(w_ds, ref_w_ds, rtol=0, atol=0)
 
 
 def test_compiled_cubin_has_zero_uninlined_calls():

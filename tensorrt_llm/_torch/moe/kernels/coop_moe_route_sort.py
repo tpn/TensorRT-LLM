@@ -53,7 +53,6 @@ from ... import cute_dsl_utils
 from ...cute_dsl_file_cache import KernelCache
 
 if cute_dsl_utils.IS_CUDA_COOP_CUTLASS_AVAILABLE:
-    import cuda.coop.cutlass as coop
     import cutlass
     import cutlass.cute as cute
     from cuda.bindings import driver as cuda
@@ -80,16 +79,18 @@ _KERNEL_CACHE = KernelCache("coop_moe_route_sort", __file__)
 class RoutingMode(enum.IntEnum):
     """Scoring and normalization modes supported by :func:`coop_moe_route_and_sort`."""
 
-    #: Sigmoid(x) + bias -> optional grouped top-2 sum / topk_group filter -> TopK -> renorm * scale
+    #: 0.5*tanh(0.5*x)+0.5 + bias -> optional grouped top-2 sum / topk_group filter -> TopK -> renorm * scale
     DEEPSEEK_V3 = 0
     #: TopK(x) -> Softmax(winners) (Renormalize & RenormalizeNaive)
     TOPK_SOFTMAX = 1
     #: Softmax(x) -> TopK (Default routing without post-TopK renormalization)
     SOFTMAX_TOPK = 2
-    #: Sigmoid(x) -> TopK -> optional renorm (SigmoidRenorm & Llama4 when renormalize=False)
+    #: 1/(1+exp(-x)) + optional bias -> TopK -> optional renorm * scale (SigmoidRenorm & MiniMaxM2/M3)
     SIGMOID_RENORM = 3
     #: sqrt(softplus(x)) + bias -> TopK -> renorm * scale (SqrtSoftplus / non-hashed DeepSeek-V4)
     SQRT_SOFTPLUS_BIAS = 4
+    #: TopK(x) -> 1/(1+exp(-winners)) (Llama4Renormalize: selects on raw logits before sigmoid)
+    TOPK_SIGMOID = 5
 
 
 def _device_capability(device_index: int) -> tuple[int, int]:
@@ -307,7 +308,6 @@ def _compile_route_kernel(
     import cuda.coop.cutlass as coop
     import cutlass
     import cutlass.cute as cute
-    from cuda.bindings import driver as cuda
 
     _, _, pack_key, unpack_score, unpack_eid = _get_dsl_helpers()
     cut_logits_dt = _cutlass_dtype_for_torch(logits_dtype)
@@ -363,18 +363,32 @@ def _compile_route_kernel(
         # Compute base score (unbiased weight source) and selection score.
         base_s = raw_l
         sel_s = raw_l
-        if cutlass.const_expr(mode == int(RoutingMode.DEEPSEEK_V3) or mode == int(RoutingMode.SIGMOID_RENORM)):
+        if cutlass.const_expr(mode == int(RoutingMode.DEEPSEEK_V3)):
+            sig = (
+                cutlass.Float32(0.5)
+                * cute.math.tanh(cutlass.Float32(0.5) * raw_l, fastmath=False)
+                + cutlass.Float32(0.5)
+            )
+            base_s = sig if in_range else cutlass.Float32(0.0)
+            sel_s = (sig + bias_v) if in_range else cutlass.Float32(neg_inf)
+        elif cutlass.const_expr(mode == int(RoutingMode.SIGMOID_RENORM)):
             sig = cutlass.Float32(1.0) / (
                 cutlass.Float32(1.0) + cute.math.exp(-raw_l, fastmath=False)
             )
             base_s = sig if in_range else cutlass.Float32(0.0)
             sel_s = (sig + bias_v) if in_range else cutlass.Float32(neg_inf)
+        elif cutlass.const_expr(mode == int(RoutingMode.TOPK_SIGMOID)):
+            sig = cutlass.Float32(1.0) / (
+                cutlass.Float32(1.0) + cute.math.exp(-raw_l, fastmath=False)
+            )
+            base_s = sig if in_range else cutlass.Float32(0.0)
+            sel_s = raw_l
         elif cutlass.const_expr(mode == int(RoutingMode.SQRT_SOFTPLUS_BIAS)):
-            # Numerically stable softplus(x) = max(x, 0) + log(1 + exp(-|x|))
+            # Numerically stable softplus(x) = max(x, 0) + log1p(exp(-|x|))
             pos = raw_l if raw_l > cutlass.Float32(0.0) else cutlass.Float32(0.0)
             abs_l = raw_l if raw_l >= cutlass.Float32(0.0) else -raw_l
-            sp = pos + cute.math.log(
-                cutlass.Float32(1.0) + cute.math.exp(-abs_l, fastmath=False),
+            sp = pos + cute.math.log1p(
+                cute.math.exp(-abs_l, fastmath=False),
                 fastmath=False,
             )
             sq = cute.math.sqrt(sp, fastmath=False)
@@ -509,9 +523,19 @@ def _compile_route_kernel(
                     coop.reduce(warp, w_exp, binary_op="add"), 0
                 )
                 w = w_exp / w_sum
+            elif cutlass.const_expr(mode == int(RoutingMode.DEEPSEEK_V3)):
+                w_sum = cute.arch.shuffle_sync(
+                    coop.reduce(warp, w, binary_op="add"), 0
+                )
+                if w_sum >= cutlass.Float32(1.220703125e-4):
+                    w = (w * routed_scale) / w_sum
+                else:
+                    w = (
+                        (w.to(cutlass.Float64) * routed_scale.to(cutlass.Float64))
+                        / (w_sum.to(cutlass.Float64) + cutlass.Float64(1.0e-20))
+                    ).to(cutlass.Float32)
             elif cutlass.const_expr(
-                mode == int(RoutingMode.DEEPSEEK_V3)
-                or mode == int(RoutingMode.SQRT_SOFTPLUS_BIAS)
+                mode == int(RoutingMode.SQRT_SOFTPLUS_BIAS)
                 or (mode == int(RoutingMode.SIGMOID_RENORM) and renormalize)
             ):
                 w_sum = cute.arch.shuffle_sync(
@@ -591,7 +615,6 @@ def _compile_single_cta_fused_route_sort_kernel(
     import cuda.coop.cutlass as coop
     import cutlass
     import cutlass.cute as cute
-    from cuda.bindings import driver as cuda
 
     _, _, pack_key, unpack_score, unpack_eid = _get_dsl_helpers()
     cut_logits_dt = _cutlass_dtype_for_torch(logits_dtype)
@@ -667,20 +690,31 @@ def _compile_single_cta_fused_route_sort_kernel(
             )
             base_s = raw_l
             sel_s = raw_l
-            if cutlass.const_expr(
-                mode == int(RoutingMode.DEEPSEEK_V3)
-                or mode == int(RoutingMode.SIGMOID_RENORM)
-            ):
+            if cutlass.const_expr(mode == int(RoutingMode.DEEPSEEK_V3)):
+                sig = (
+                    cutlass.Float32(0.5)
+                    * cute.math.tanh(cutlass.Float32(0.5) * raw_l, fastmath=False)
+                    + cutlass.Float32(0.5)
+                )
+                base_s = sig if in_range else cutlass.Float32(0.0)
+                sel_s = (sig + bias_v) if in_range else cutlass.Float32(neg_inf)
+            elif cutlass.const_expr(mode == int(RoutingMode.SIGMOID_RENORM)):
                 sig = cutlass.Float32(1.0) / (
                     cutlass.Float32(1.0) + cute.math.exp(-raw_l, fastmath=False)
                 )
                 base_s = sig if in_range else cutlass.Float32(0.0)
                 sel_s = (sig + bias_v) if in_range else cutlass.Float32(neg_inf)
+            elif cutlass.const_expr(mode == int(RoutingMode.TOPK_SIGMOID)):
+                sig = cutlass.Float32(1.0) / (
+                    cutlass.Float32(1.0) + cute.math.exp(-raw_l, fastmath=False)
+                )
+                base_s = sig if in_range else cutlass.Float32(0.0)
+                sel_s = raw_l
             elif cutlass.const_expr(mode == int(RoutingMode.SQRT_SOFTPLUS_BIAS)):
                 pos = raw_l if raw_l > cutlass.Float32(0.0) else cutlass.Float32(0.0)
                 abs_l = raw_l if raw_l >= cutlass.Float32(0.0) else -raw_l
-                sp = pos + cute.math.log(
-                    cutlass.Float32(1.0) + cute.math.exp(-abs_l, fastmath=False),
+                sp = pos + cute.math.log1p(
+                    cute.math.exp(-abs_l, fastmath=False),
                     fastmath=False,
                 )
                 sq = cute.math.sqrt(sp, fastmath=False)
@@ -815,9 +849,19 @@ def _compile_single_cta_fused_route_sort_kernel(
                         coop.reduce(warp, w_exp, binary_op="add"), 0
                     )
                     w = w_exp / w_sum
+                elif cutlass.const_expr(mode == int(RoutingMode.DEEPSEEK_V3)):
+                    w_sum = cute.arch.shuffle_sync(
+                        coop.reduce(warp, w, binary_op="add"), 0
+                    )
+                    if w_sum >= cutlass.Float32(1.220703125e-4):
+                        w = (w * routed_scale) / w_sum
+                    else:
+                        w = (
+                            (w.to(cutlass.Float64) * routed_scale.to(cutlass.Float64))
+                            / (w_sum.to(cutlass.Float64) + cutlass.Float64(1.0e-20))
+                        ).to(cutlass.Float32)
                 elif cutlass.const_expr(
-                    mode == int(RoutingMode.DEEPSEEK_V3)
-                    or mode == int(RoutingMode.SQRT_SOFTPLUS_BIAS)
+                    mode == int(RoutingMode.SQRT_SOFTPLUS_BIAS)
                     or (mode == int(RoutingMode.SIGMOID_RENORM) and renormalize)
                 ):
                     w_sum = cute.arch.shuffle_sync(
@@ -1051,7 +1095,6 @@ def _compile_single_cta_sort_kernel(
     import cuda.coop.cutlass as coop
     import cutlass
     import cutlass.cute as cute
-    from cuda.bindings import driver as cuda
 
     sort_end_bit = 9 if block_threads <= 256 else 10
     rld_ipt = 4
@@ -1269,7 +1312,6 @@ def _compile_multi_cta_sort_pipeline(
     import cuda.coop.cutlass as coop
     import cutlass
     import cutlass.cute as cute
-    from cuda.bindings import driver as cuda
 
     ipt = MULTI_SORT_IPT
     tile_n = block_threads * ipt
